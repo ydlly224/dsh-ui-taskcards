@@ -1,31 +1,42 @@
 /**
- * Tests for the DSH 0.2.2-rc.5 migration of `taskcard_delete`'s existence read.
+ * Tests for taskcard_delete existence read after the v0.7.2 P0 fix.
  *
- * Background: `Session#ownEvents()` / `eventAt()` / `snapshotEvents()` are
- * `deprecated` in rc.5 ("Existing logic may remain unmigrated for now, but new
- * calls are prohibited"), and the supported channel is the asynchronous
- * `ctx.sessionQuery`. `lib/index.js` therefore reads `sessionQuery.readSession()`
- * first and falls back to the deprecated `ownEvents()` only when that channel is
- * missing, throws, or busts its 750ms budget.
+ * Background: v0.7.1 read ctx.sessionQuery.readSession() FIRST. That call
+ * synchronously deep-copies and replay-validates the whole raw log host-side
+ * (Session.create -> snapshotJsonValue -> walkJsonValue, @dsh-session
+ * lib/index.js:1130/1456/1480), so on the 147MB / 143MB / 106MB zstd session logs
+ * it blocked the event loop for tens of seconds and dsh web HTTP/WebSocket traffic
+ * stopped being served. The 750ms settleWithin budget does not cancel that work —
+ * it only stops the caller from awaiting it.
+ *
+ * Current contract (lib/index.js, readOwnEventLogForDelete):
+ * 1. Session#ownEvents() first — deprecated on rc.5, kept deliberately because it
+ *    is the only read that cannot block the host (one cached array slice).
+ * 2. only when the live read is unavailable: a size gate
+ *    (READ_SESSION_MAX_EVENTS = 50000 / READ_SESSION_MAX_BYTES = 20MB), then
+ *    ctx.sessionQuery.readSession() for a log small enough to clone safely.
+ * 3. a live retry as the last resort; null = "unknown" -> submitted.
  *
  * What is faked and what is real:
- * - `ctx` is a hand-written fake (the plugin's own `apply` contract: tools +
+ * - ctx is a hand-written fake (the plugin own apply contract: tools +
  *   sessionProjections + optional reflect + optional logger).
- * - `sessionQuery` is a fake engine: `readSession` answers the exact
- *   `{ session, inheritedEventCount, events }` snapshot the host returns, built
- *   from a real Session's `snapshotEvents()`, so the plugin's own-range cut is
- *   exercised against faithful data.
- * - the `session` is a **real** rc.5 `Session` (detached, via `Session.create`)
- *   whenever the write path runs: `appendPluginRecord` only accepts a genuine
- *   `Session` receiver, so a fake one could not prove `deleted`/`forced`/
- *   `submitted` end-to-end. Where the host package is unavailable the
- *   write-path tests skip; the read-only ones keep running on stub sessions.
- * - the deprecated reader is instrumented, never trusted: tests that assert the
- *   new channel did the work replace `session.ownEvents` with a spy (or with
- *   `undefined` to simulate a host build that dropped it).
+ * - sessionQuery is a fake engine: readSession answers the exact
+ *   { session, inheritedEventCount, events } snapshot the host returns, built from
+ *   a real Session snapshotEvents(), so the plugin own-range cut is exercised
+ *   against faithful data.
+ * - the session is a **real** rc.5 Session (detached, via Session.create) whenever
+ *   the write path runs: appendPluginRecord only accepts a genuine Session
+ *   receiver, so a fake one could not prove deleted/forced/submitted end-to-end.
+ *   Where the host package is unavailable the write-path tests skip; the read-only
+ *   ones keep running on stub sessions.
+ * - log size is faked by shadowing the prototype getter Session#seq
+ *   (pretendLogSize), which is exactly what the plugin reads.
+ * - both readers are instrumented, never trusted: spies count calls (and can throw
+ *   on demand) so the tests can prove *which* channel answered.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 
 import { apply } from "../lib/index.js";
 
@@ -48,8 +59,8 @@ const TODO_EVENT = "todo/write";
 // --- harness ---------------------------------------------------------------
 
 /**
- * Fake plugin context. `sessionQuery` is reachable either directly on ctx (the
- * non-strict path) or only through `ctx.reflect.get` (the strict-proxy path the
+ * Fake plugin context. sessionQuery is reachable either directly on ctx (the
+ * non-strict path) or only through ctx.reflect.get (the strict-proxy path the
  * plugin actually sees in the host) — tests cover both probe channels.
  */
 function makeCtx({ sessionQuery, probe = "reflect", logger = true } = {}) {
@@ -73,19 +84,19 @@ function makeCtx({ sessionQuery, probe = "reflect", logger = true } = {}) {
   return { ctx, captured };
 }
 
-/** The registered `taskcard_delete` definition. */
+/** The registered taskcard_delete definition. */
 function deleteTool(captured) {
   const tool = captured.tools.find((definition) => definition.name === "taskcard_delete");
   assert.ok(tool, "taskcard_delete registered by apply()");
   return tool;
 }
 
-/** Invoke one tool the way the host does: `execute(args, exec)`. */
+/** Invoke one tool the way the host does: execute(args, exec). */
 async function callDelete(captured, session, args) {
   return deleteTool(captured).execute(args, { agent: { session } });
 }
 
-/** Real detached Session seeded with plugin records (the host's own write path). */
+/** Real detached Session seeded with plugin records (the host own write path). */
 function realSession(id) {
   assert.ok(HAS_HOST_SESSION, "host @deepseek-ai/dsh-session available");
   return host.Session.create(id);
@@ -96,7 +107,7 @@ function seedNotice(session, noticeData) {
   host.appendPluginRecord(session, NOTIFY_EVENT, noticeData);
 }
 
-/** A fake `sessionQuery` engine shaped like the host's `SessionQueryEngine`. */
+/** A fake sessionQuery engine shaped like the host SessionQueryEngine. */
 function makeQuery(handler) {
   const calls = { readSession: [], inspectSession: [] };
   const engine = {
@@ -113,7 +124,7 @@ function makeQuery(handler) {
   return engine;
 }
 
-/** The exact snapshot the host's `readSession` answers for a real Session. */
+/** The exact snapshot the host readSession answers for a real Session. */
 function snapshotOf(session) {
   return {
     session: structuredClone(session.header),
@@ -122,18 +133,35 @@ function snapshotOf(session) {
   };
 }
 
-/** Wrap a real `ownEvents` in a call counter (the deprecated fallback's evidence). */
-function spyOwnEvents(session) {
+/** Wrap a real ownEvents in a call counter (the live read evidence). */
+function spyOwnEvents(session, { throwOnCall = [] } = {}) {
   const calls = { count: 0 };
   const real = session.ownEvents.bind(session);
   Object.defineProperty(session, "ownEvents", {
     configurable: true,
     value: () => {
       calls.count += 1;
+      if (throwOnCall.includes(calls.count)) throw new Error("transient ownEvents() failure");
       return real();
     }
   });
   return calls;
+}
+
+/**
+ * Pretend the live log is count events long.
+ *
+ * Session#seq is a prototype getter returning log.length; the plugin reads it as
+ * this session size, so shadowing it is the faithful way to fake a
+ * multi-hundred-thousand-event log without materializing one.
+ */
+function pretendLogSize(session, count) {
+  Object.defineProperty(session, "seq", { configurable: true, value: count });
+}
+
+/** Drop the deprecated reader, like a host build that removed it. */
+function dropOwnEvents(session) {
+  Object.defineProperty(session, "ownEvents", { configurable: true, value: undefined });
 }
 
 /** A stub session: exactly the surface the plugin reads, no host Session. */
@@ -144,6 +172,12 @@ function stubSession(id, events) {
   };
 }
 
+/** One debug read-report line, whatever its values. */
+const READ_REPORT = /taskcard_delete read session=/;
+
+/** The read-report lines the plugin emitted. */
+const readReports = (captured) => captured.logs.filter((line) => READ_REPORT.test(line));
+
 const notice = (id) => ({
   id,
   target: "target-session",
@@ -151,48 +185,41 @@ const notice = (id) => ({
   createdAt: "2026-11-20T00:00:00.000Z"
 });
 const noticeEvent = (id, seq) => ({ type: NOTIFY_EVENT, seq, data: notice(id) });
-const deleteEvent = (id, seq) => ({ type: DELETE_EVENT, seq, data: { kind: "id", id } });
 
-// --- (a) async session-query channel first ---------------------------------
+// --- (a) live session first: the only non-blocking read ---------------------
 
-test("a1: sessionQuery 可用时走新通道：readSession 被调用、ownEvents 未被调用，status=deleted", async (t) => {
+test("a1: seq=312000 的大会话走 live，readSession 一次都不调用，日志留下 skip 原因", async (t) => {
   if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
   const session = realSession("session-a1");
   const cardId = "8f3bf8a1-1111-4aaa-8bbb-0123456789ab";
   seedNotice(session, notice(cardId));
-  // The deprecated reader must not be reached on the happy path: replace it with
-  // a tripwire that fails the test if the plugin still calls it.
-  let ownEventsCalls = 0;
-  Object.defineProperty(session, "ownEvents", {
-    configurable: true,
-    value: () => {
-      ownEventsCalls += 1;
-      throw new Error("deprecated ownEvents() must not be called when sessionQuery answers");
-    }
-  });
+  pretendLogSize(session, 312000);
+  // sessionQuery is fully available — it must still never be used for this size.
   const query = makeQuery(async () => snapshotOf(session));
   const { captured } = makeCtx({ sessionQuery: query });
+  const ownEvents = spyOwnEvents(session);
 
   const result = await callDelete(captured, session, { id: cardId });
 
-  assert.deepEqual(query.calls.readSession, ["session-a1"], "async channel addressed the calling session");
-  assert.equal(query.calls.inspectSession.length, 0, "inspectSession is not the migration path");
-  assert.equal(ownEventsCalls, 0, "deprecated ownEvents() never called");
+  assert.deepEqual(query.calls.readSession, [], "readSession must not run on a 312k-event log");
+  assert.equal(ownEvents.count, 1, "the live read answered, exactly once");
   assert.equal(result.status, "deleted");
   assert.equal(result.ok, true);
-  assert.equal(result.kind, "id");
-  // The record really landed in the log, with the complete id.
+  assert.equal(result.id, cardId);
   const written = session.snapshotEvents().filter((event) => event.type === DELETE_EVENT);
-  assert.equal(written.length, 1);
-  assert.deepEqual(written[0].data, { kind: "id", id: cardId });
-  // The full-log read is the part that scales with history, so it is timed.
-  assert.ok(
-    captured.logs.some((line) => /sessionQuery\.readSession session-a1: 1 own \/ 1 total events in \d+ms/.test(line)),
-    "read cost recorded: " + JSON.stringify(captured.logs)
-  );
+  assert.deepEqual(written.map((event) => event.data), [{ kind: "id", id: cardId }]);
+
+  const reports = readReports(captured);
+  assert.equal(reports.length, 1, "exactly one read report per delete: " + JSON.stringify(reports));
+  const line = reports[0];
+  assert.match(line, /path=live/, line);
+  assert.match(line, /events=312000/, line);
+  assert.match(line, /gate=skip-readSession:events=312000>=50000/, "the skip reason is recorded: " + line);
+  assert.match(line, /limits=events>=50000,bytes>=20971520/, line);
+  assert.doesNotMatch(line, /部署 v1/, "no event content in the log line: " + line);
 });
 
-test("a2: 新通道也负责 id 前缀补全（写入完整 id），且 sessionQuery 可从 ctx 直读", async (t) => {
+test("a2: live 可用时小会话也不走 readSession（默认路径），前缀补全照旧", async (t) => {
   if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
   const session = realSession("session-a2");
   const fullId = "8f3bf8a1-2222-4aaa-8bbb-0123456789ab";
@@ -203,14 +230,18 @@ test("a2: 新通道也负责 id 前缀补全（写入完整 id），且 sessionQ
 
   const result = await callDelete(captured, session, { id: "8f3bf8a1" });
 
-  assert.deepEqual(query.calls.readSession, ["session-a2"]);
+  assert.deepEqual(query.calls.readSession, [], "the live read wins whenever it answers");
   assert.equal(result.status, "deleted");
   assert.equal(result.id, fullId, "prefix completed to the full card id before the verdict");
   const written = session.snapshotEvents().filter((event) => event.type === DELETE_EVENT);
   assert.deepEqual(written[0].data, { kind: "id", id: fullId });
+  const line = readReports(captured)[0];
+  assert.match(line, /path=live/, line);
+  assert.match(line, /gate=open/, "a small live log reports an open gate: " + line);
+  assert.match(line, /reason=ownEvents/, line);
 });
 
-test("a3: 新通道下 already_deleted / not_found 的判定不变", async (t) => {
+test("a3: live 路径下 already_deleted / not_found 的判定不变", async (t) => {
   if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
   const session = realSession("session-a3");
   const cardId = "8f3bf8a1-3333-4aaa-8bbb-0123456789ab";
@@ -225,150 +256,388 @@ test("a3: 新通道下 already_deleted / not_found 的判定不变", async (t) =
   const missing = await callDelete(captured, session, { id: "ffffffff-0000-4000-8000-000000000000" });
   assert.equal(missing.status, "not_found");
   assert.equal(missing.ok, false);
-  assert.equal(query.calls.readSession.length, 3, "every call took the async channel");
+  assert.equal(query.calls.readSession.length, 0, "three deletes, still no async read");
 });
 
-// --- (b) sessionQuery throws -> deprecated fallback ------------------------
+// --- (b) the size-gated async channel, live-read-unavailable only -----------
 
-test("b1: sessionQuery 抛错 → 回退 ownEvents，status=deleted（仍写入正确记录）", async (t) => {
+test("b1: live 不可用 + 小会话（seq=120）→ 走 readSession，status=deleted", async (t) => {
   if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
   const session = realSession("session-b1");
   const cardId = "8f3bf8a1-4444-4aaa-8bbb-0123456789ab";
   seedNotice(session, notice(cardId));
-  const ownEvents = spyOwnEvents(session);
+  pretendLogSize(session, 120);
+  dropOwnEvents(session);
+  const query = makeQuery(async () => snapshotOf(session));
+  const { captured } = makeCtx({ sessionQuery: query });
+
+  const result = await callDelete(captured, session, { id: cardId });
+
+  assert.deepEqual(query.calls.readSession, ["session-b1"], "small log: the async channel is allowed");
+  assert.equal(result.status, "deleted");
+  const written = session.snapshotEvents().filter((event) => event.type === DELETE_EVENT);
+  assert.deepEqual(written.map((event) => event.data), [{ kind: "id", id: cardId }]);
+  const line = readReports(captured)[0];
+  assert.match(line, /path=readSession/, line);
+  assert.match(line, /events=120/, line);
+  assert.match(line, /gate=open/, line);
+  assert.match(line, /reason=ownEvents-missing/, line);
+});
+
+test("b2: live 形状坏（缺失 / 抛错 / 非数组）→ 回退 readSession", async (t) => {
+  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  const shapes = ["missing", "throws", "not-array"];
+  let index = 0;
+  for (const shape of shapes) {
+    index += 1;
+    const cardId = "8f3bf8a1-5555-4aaa-8bbb-012345678" + String(index).padStart(3, "0");
+    const session = realSession("session-b2-" + index);
+    seedNotice(session, notice(cardId));
+    if (shape === "missing") {
+      dropOwnEvents(session);
+    } else if (shape === "throws") {
+      Object.defineProperty(session, "ownEvents", {
+        configurable: true,
+        value: () => { throw new Error("ownEvents exploded"); }
+      });
+    } else {
+      Object.defineProperty(session, "ownEvents", { configurable: true, value: () => "not-an-array" });
+    }
+    const query = makeQuery(async () => snapshotOf(session));
+    const { captured } = makeCtx({ sessionQuery: query });
+    const result = await callDelete(captured, session, { id: cardId });
+    assert.equal(result.status, "deleted", shape + ": the async channel answered");
+    assert.deepEqual(query.calls.readSession, ["session-b2-" + index], shape + ": channel used");
+    assert.match(readReports(captured)[0], /path=readSession/, shape + ": report");
+  }
+});
+
+test("b3: readSession 通道下 already_deleted / not_found / 前缀补全均不变", async (t) => {
+  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  const session = realSession("session-b3");
+  const cardId = "8f3bf8a1-6666-4aaa-8bbb-0123456789ab";
+  seedNotice(session, notice(cardId));
+  dropOwnEvents(session);
+  const query = makeQuery(async () => snapshotOf(session));
+  const { captured } = makeCtx({ sessionQuery: query });
+
+  const prefixed = await callDelete(captured, session, { id: "8f3bf8a1" });
+  assert.equal(prefixed.status, "deleted");
+  assert.equal(prefixed.id, cardId, "prefix completed through the async channel");
+  const again = await callDelete(captured, session, { id: cardId });
+  assert.equal(again.status, "already_deleted");
+  const missing = await callDelete(captured, session, { id: "ffffffff-0000-4000-8000-000000000000" });
+  assert.equal(missing.status, "not_found");
+  assert.equal(missing.ok, false);
+  assert.equal(query.calls.readSession.length, 3, "every call took the async fallback");
+});
+
+test("b4: content 地址在两条通道上都照常归一化，且 live 路径不回退通道", async () => {
+  const legacyDelete = { type: DELETE_EVENT, data: { kind: "content", sessionId: "session-b4", content: "deploy mirror" } };
+  const todo = { type: TODO_EVENT, data: { todos: [{ content: "Deploy: Mirror", status: "pending" }] } };
+
+  // Live path: a stub with its own log answers, the channel is never asked.
+  const liveStub = stubSession("session-b4", [todo, legacyDelete]);
+  const liveQuery = makeQuery(async () => { throw new Error("must not be called"); });
+  const liveCtx = makeCtx({ sessionQuery: liveQuery });
+  const already = await callDelete(liveCtx.captured, liveStub, { content: "deploy mirror" });
+  assert.equal(already.status, "already_deleted");
+  assert.equal(already.ok, true);
+  const absentLive = await callDelete(liveCtx.captured, liveStub, { content: "完全不存在" });
+  assert.equal(absentLive.status, "not_found");
+  assert.equal(liveQuery.calls.readSession.length, 0, "live read answered both calls");
+
+  // Channel path: same evidence, delivered by the size-gated fallback.
+  const channelStub = {
+    header: { id: "session-b4", delegationDepth: 0 },
+    seq: 2
+  };
+  const channelQuery = makeQuery(async () => ({
+    session: { id: "session-b4" },
+    inheritedEventCount: 0,
+    events: [todo, legacyDelete]
+  }));
+  const channelCtx = makeCtx({ sessionQuery: channelQuery });
+  const already2 = await callDelete(channelCtx.captured, channelStub, { content: "deploy mirror" });
+  assert.equal(already2.status, "already_deleted");
+  assert.equal(channelQuery.calls.readSession.length, 1, "fallback used when the live log is absent");
+  const absent2 = await callDelete(channelCtx.captured, channelStub, { content: "完全不存在" });
+  assert.equal(absent2.status, "not_found");
+});
+
+
+test("b5: 规模闸门真正拦住 readSession（事件数 / 字节数 / 头部估算）→ submitted，零读取", async (t) => {
+  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  const cases = [
+    {
+      label: "事件数超限",
+      setup: (session) => pretendLogSize(session, 120000),
+      gate: "gate=skip-readSession:events=120000>=50000"
+    },
+    {
+      label: "字节数超限",
+      setup: (session) => {
+        pretendLogSize(session, 10);
+        Object.defineProperty(session, "byteLength", { configurable: true, value: 32 * 1024 * 1024 });
+      },
+      gate: "gate=skip-readSession:bytes=33554432>=20971520"
+    },
+    {
+      label: "无 seq 时用持久化头部估算",
+      setup: (session) => {
+        Object.defineProperty(session, "seq", { configurable: true, value: undefined });
+        Object.defineProperty(session, "header", {
+          configurable: true,
+          value: { ...session.header, eventCount: 60000 }
+        });
+      },
+      gate: "gate=skip-readSession:events=60000>=50000"
+    }
+  ];
+  let index = 0;
+  for (const item of cases) {
+    index += 1;
+    const session = realSession("session-b5-" + index);
+    dropOwnEvents(session);
+    item.setup(session);
+    const query = makeQuery(async () => { throw new Error("must not read: " + item.label); });
+    const { captured } = makeCtx({ sessionQuery: query });
+
+    const result = await callDelete(captured, session, { id: "8f3bf8a1-0000-4000-8000-00000000000" + index });
+
+    assert.equal(result.status, "submitted", item.label + ": unknown existence, never a blocking read");
+    assert.equal(query.calls.readSession.length, 0, item.label + ": readSession never called");
+    const line = readReports(captured)[0];
+    assert.match(line, /path=skip/, item.label + ": " + line);
+    assert.ok(line.includes(item.gate), item.label + ": " + line);
+  }
+});
+
+test("b6: 阈值边界：≥50,000 事件 / ≥20MiB 必须跳过（readSession 零调用），差 1 才可读", async (t) => {
+  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  const MiB = 1024 * 1024;
+
+  // --- exactly 50,000 events: refused before any read (>= bound).
+  const atEvents = realSession("session-b6-at-events");
+  pretendLogSize(atEvents, 50_000);
+  dropOwnEvents(atEvents);
+  const atEventsQuery = makeQuery(async () => { throw new Error("must not read at the event limit"); });
+  const atEventsCtx = makeCtx({ sessionQuery: atEventsQuery });
+  const atEventsResult = await callDelete(atEventsCtx.captured, atEvents, {
+    id: "deadbeef-0000-4000-8000-000000000001"
+  });
+  assert.deepEqual(atEventsQuery.calls.readSession, [], "exactly 50,000 must not reach readSession");
+  assert.equal(atEventsResult.status, "submitted", "unknown existence instead of a >100ms block");
+  assert.match(readReports(atEventsCtx.captured)[0], /gate=skip-readSession:events=50000>=50000/);
+
+  // --- exactly 20 MiB: refused too.
+  const atBytes = realSession("session-b6-at-bytes");
+  pretendLogSize(atBytes, 10);
+  Object.defineProperty(atBytes, "byteLength", { configurable: true, value: 20 * MiB });
+  dropOwnEvents(atBytes);
+  const atBytesQuery = makeQuery(async () => { throw new Error("must not read at the byte limit"); });
+  const atBytesCtx = makeCtx({ sessionQuery: atBytesQuery });
+  const atBytesResult = await callDelete(atBytesCtx.captured, atBytes, {
+    id: "deadbeef-0000-4000-8000-000000000002"
+  });
+  assert.deepEqual(atBytesQuery.calls.readSession, [], "exactly 20 MiB must not reach readSession");
+  assert.equal(atBytesResult.status, "submitted");
+  assert.match(readReports(atBytesCtx.captured)[0], /gate=skip-readSession:bytes=20971520>=20971520/);
+
+  // --- one below each limit: still read (a stub answers an empty own range, so
+  // the verdict is not_found and nothing is written).
+  const underEvents = {
+    header: { id: "session-b6-under-events", delegationDepth: 0 },
+    seq: 49_999
+  };
+  const underEventsQuery = makeQuery(async () => ({
+    session: { id: "session-b6-under-events" },
+    inheritedEventCount: 0,
+    events: []
+  }));
+  const underEventsCtx = makeCtx({ sessionQuery: underEventsQuery });
+  const underEventsResult = await callDelete(underEventsCtx.captured, underEvents, {
+    id: "deadbeef-0000-4000-8000-000000000003"
+  });
+  assert.deepEqual(underEventsQuery.calls.readSession, ["session-b6-under-events"], "49,999 is under the limit");
+  assert.equal(underEventsResult.status, "not_found", "the readable empty own range proves absence");
+  assert.match(readReports(underEventsCtx.captured)[0], /gate=open/, "gate open one below the limit");
+  assert.match(readReports(underEventsCtx.captured)[0], /events=49999/, "the boundary estimate is logged");
+
+  const underBytes = {
+    header: { id: "session-b6-under-bytes", delegationDepth: 0 },
+    seq: 10,
+    byteLength: 20 * MiB - 1
+  };
+  const underBytesQuery = makeQuery(async () => ({
+    session: { id: "session-b6-under-bytes" },
+    inheritedEventCount: 0,
+    events: []
+  }));
+  const underBytesCtx = makeCtx({ sessionQuery: underBytesQuery });
+  const underBytesResult = await callDelete(underBytesCtx.captured, underBytes, {
+    id: "deadbeef-0000-4000-8000-000000000004"
+  });
+  assert.deepEqual(underBytesQuery.calls.readSession, ["session-b6-under-bytes"], "20MiB - 1 is under the limit");
+  assert.equal(underBytesResult.status, "not_found");
+  assert.match(readReports(underBytesCtx.captured)[0], /bytes=20971519/, "the boundary estimate is logged");
+
+  // --- well over each limit: still refused, and the reason carries the >= bound.
+  const overEvents = realSession("session-b6-over-events");
+  pretendLogSize(overEvents, 50_001);
+  dropOwnEvents(overEvents);
+  const overEventsQuery = makeQuery(async () => { throw new Error("must not read over-limit events"); });
+  const overEventsCtx = makeCtx({ sessionQuery: overEventsQuery });
+  const overEventsResult = await callDelete(overEventsCtx.captured, overEvents, {
+    id: "8f3bf8a1-0000-4000-8000-000000000001"
+  });
+  assert.deepEqual(overEventsQuery.calls.readSession, [], "50,001 events: readSession is never called");
+  assert.equal(overEventsResult.status, "submitted", "unknown existence instead of a blocking read");
+  assert.match(readReports(overEventsCtx.captured)[0], /gate=skip-readSession:events=50001>=50000/);
+
+  const overBytes = realSession("session-b6-over-bytes");
+  Object.defineProperty(overBytes, "byteLength", { configurable: true, value: 20 * MiB + 1 });
+  dropOwnEvents(overBytes);
+  const overBytesQuery = makeQuery(async () => { throw new Error("must not read over-limit bytes"); });
+  const overBytesCtx = makeCtx({ sessionQuery: overBytesQuery });
+  const overBytesResult = await callDelete(overBytesCtx.captured, overBytes, {
+    id: "8f3bf8a1-0000-4000-8000-000000000002"
+  });
+  assert.deepEqual(overBytesQuery.calls.readSession, [], "20 MiB + 1: readSession is never called");
+  assert.equal(overBytesResult.status, "submitted");
+  assert.match(readReports(overBytesCtx.captured)[0], /gate=skip-readSession:bytes=20971521>=20971520/);
+});
+
+// --- (c) budget / rejection: fall back, never throw, never leak -------------
+
+test("c1: readSession 挂住超过 750ms → 回退 live 重试，deleted；迟到 rejection 不产生 unhandledRejection", async (t) => {
+  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  const session = realSession("session-c1");
+  const cardId = "8f3bf8a1-7777-4aaa-8bbb-0123456789ab";
+  seedNotice(session, notice(cardId));
+  pretendLogSize(session, 120);
+  // First live attempt fails (transient), the retry after the budget answers.
+  const ownEvents = spyOwnEvents(session, { throwOnCall: [1] });
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const query = makeQuery(() => new Promise((_resolve, reject) => {
+      setTimeout(() => reject(new Error("late readSession failure")), 900);
+    }));
+    const { captured } = makeCtx({ sessionQuery: query });
+
+    const startedAt = Date.now();
+    const result = await callDelete(captured, session, { id: cardId });
+    const elapsed = Date.now() - startedAt;
+
+    assert.equal(result.status, "deleted", "the live retry answered after the budget expired");
+    assert.equal(ownEvents.count, 2, "one failed live attempt, then one retry");
+    assert.deepEqual(query.calls.readSession, ["session-c1"]);
+    // ~750ms budget with slack for a loaded runner, far below the old hang.
+    assert.ok(elapsed >= 700, "waited for the 750ms budget, got " + elapsed + "ms");
+    assert.ok(elapsed < 2000, "did not hang past the budget, got " + elapsed + "ms");
+    const line = readReports(captured)[0];
+    assert.match(line, /path=live/, line);
+    assert.match(line, /reason=ownEvents-threw,retry:ownEvents/, line);
+    assert.ok(
+      captured.logs.some((entry) => /taskcard_delete readSession session-c1: failed \(timeout\) after \d+ms/.test(entry)),
+      "the readSession timeout is named in the debug log: " + JSON.stringify(captured.logs)
+    );
+
+    // The losing promise rejects *after* the caller stopped waiting.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(unhandled.length, 0, "late rejection swallowed: " + String(unhandled[0] ?? ""));
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("c2: readSession 直接拒绝 → 回退 live 重试，already_deleted / not_found 均正确", async (t) => {
+  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  const cardId = "8f3bf8a1-8888-4aaa-8bbb-0123456789ab";
+
+  const session = realSession("session-c2");
+  seedNotice(session, notice(cardId));
+  host.appendPluginRecord(session, DELETE_EVENT, { kind: "id", id: cardId });
+  pretendLogSize(session, 200);
+  const ownEvents = spyOwnEvents(session, { throwOnCall: [1] });
   const query = makeQuery(async () => { throw new Error("E_SESSION_NOT_FOUND simulated"); });
   const { captured } = makeCtx({ sessionQuery: query });
 
   const result = await callDelete(captured, session, { id: cardId });
-
-  assert.deepEqual(query.calls.readSession, ["session-b1"], "async channel was attempted");
-  assert.equal(ownEvents.count, 1, "deprecated fallback read the log exactly once");
-  assert.equal(result.status, "deleted");
-  const written = session.snapshotEvents().filter((event) => event.type === DELETE_EVENT);
-  assert.equal(written.length, 1);
-  assert.ok(
-    captured.logs.some((line) => line.includes("sessionQuery unavailable for session-b1")),
-    "degradation is recorded: " + JSON.stringify(captured.logs)
-  );
-});
-
-test("b2: 回退路径下 already_deleted（真实 Session：先 notify 再 delete）", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
-  const session = realSession("session-b2");
-  const cardId = "8f3bf8a1-5555-4aaa-8bbb-0123456789ab";
-  seedNotice(session, notice(cardId));
-  host.appendPluginRecord(session, DELETE_EVENT, { kind: "id", id: cardId });
-  const ownEvents = spyOwnEvents(session);
-  const query = makeQuery(async () => { throw new Error("boom"); });
-  const { captured } = makeCtx({ sessionQuery: query });
-
-  const result = await callDelete(captured, session, { id: cardId });
-
-  assert.equal(ownEvents.count, 1, "fallback read happened");
+  assert.deepEqual(query.calls.readSession, ["session-c2"], "the async channel was attempted");
+  assert.equal(ownEvents.count, 2, "live retried after the rejection");
   assert.equal(result.status, "already_deleted");
   assert.equal(result.ok, true);
+  const line = readReports(captured)[0];
+  assert.match(line, /path=live/, line);
+  assert.match(line, /reason=ownEvents-threw,retry:ownEvents/, line);
+
+  // Same wiring, log with no such card: an empty (but readable) own range is
+  // evidence of absence, not "unknown".
+  const empty = realSession("session-c2-empty");
+  pretendLogSize(empty, 200);
+  spyOwnEvents(empty, { throwOnCall: [1] });
+  const emptyQuery = makeQuery(async () => { throw new Error("down"); });
+  const emptyCtx = makeCtx({ sessionQuery: emptyQuery });
+  const missing = await callDelete(emptyCtx.captured, empty, { id: "deadbeef-0000-4000-8000-000000000001" });
+  assert.equal(missing.status, "not_found", "readable empty log proves absence");
+  assert.equal(missing.ok, false);
+  const forced = await callDelete(emptyCtx.captured, empty, { id: "deadbeef-0000-4000-8000-000000000002", force: true });
+  assert.equal(forced.status, "forced");
 });
 
-test("b3: 回退路径下 not_found / already_deleted 不变，content 地址照常归一化", async () => {
-  // Stub session: both outcomes are write-free, so no host Session is needed.
-  const legacyDelete = { type: DELETE_EVENT, data: { kind: "content", sessionId: "session-b3", content: "deploy mirror" } };
-  const todo = { type: TODO_EVENT, data: { todos: [{ content: "Deploy: Mirror", status: "pending" }] } };
-  const session = stubSession("session-b3", [todo, legacyDelete]);
-  const query = makeQuery(async () => { throw new Error("down"); });
-  const { captured } = makeCtx({ sessionQuery: query });
-
-  // Announcement (todo) is older than the deletion record -> already deleted,
-  // despite the case/punctuation difference (normText folding).
-  const already = await callDelete(captured, session, { content: "deploy mirror" });
-  assert.equal(already.status, "already_deleted");
-  assert.equal(already.ok, true);
-
-  const absent = await callDelete(captured, session, { content: "完全不存在" });
-  assert.equal(absent.status, "not_found");
-  assert.equal(absent.ok, false);
-  assert.equal(query.calls.readSession.length, 2, "both calls attempted the async channel first");
-});
-
-// --- (c) neither channel answers -> never throws ---------------------------
-
-test("c1: 两通道都不可用 → status=submitted（未知），不抛；force 也无法把未知变成 forced", async (t) => {
+test("c3: live 与 readSession 都不可用 → submitted（未知），不抛，盲写照旧落库", async (t) => {
   if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
-  const session = realSession("session-c1");
-  const cardId = "8f3bf8a1-6666-4aaa-8bbb-0123456789ab";
-  seedNotice(session, notice(cardId));
-  // Simulate the note's endgame: a host build that dropped the deprecated reader.
-  Object.defineProperty(session, "ownEvents", { configurable: true, value: undefined });
-  const query = makeQuery(async () => { throw new Error("no persistence"); });
-  const { captured } = makeCtx({ sessionQuery: query });
-
-  const result = await callDelete(captured, session, { id: cardId });
+  // Rejection, immediately.
+  const rejected = realSession("session-c3-reject");
+  const cardId = "8f3bf8a1-9999-4aaa-8bbb-0123456789ab";
+  seedNotice(rejected, notice(cardId));
+  pretendLogSize(rejected, 120);
+  dropOwnEvents(rejected);
+  const rejectQuery = makeQuery(async () => { throw new Error("no persistence"); });
+  const rejectCtx = makeCtx({ sessionQuery: rejectQuery });
+  const result = await callDelete(rejectCtx.captured, rejected, { id: cardId });
   assert.equal(result.status, "submitted", "unknown existence keeps the documented pre-0.4 outcome");
   assert.equal(result.ok, true);
-  // The blind write still landed: submitted means "written, existence unknown".
-  assert.equal(session.snapshotEvents().filter((event) => event.type === DELETE_EVENT).length, 1);
+  assert.equal(
+    rejected.snapshotEvents().filter((event) => event.type === DELETE_EVENT).length,
+    1,
+    "submitted means written, existence unknown"
+  );
+  assert.match(readReports(rejectCtx.captured)[0], /path=null/, "rejected read reports the null path");
+  assert.match(readReports(rejectCtx.captured)[0], /readSession-unavailable/, "and why");
+  assert.ok(
+    rejectCtx.captured.logs.some((entry) => entry.includes("failed (rejected: no persistence)")),
+    "the rejection is named in the debug log: " + JSON.stringify(rejectCtx.captured.logs)
+  );
 
-  const forced = await callDelete(captured, session, { id: "ffffffff-0000-4000-8000-000000000000", force: true });
-  assert.equal(forced.status, "submitted", "force cannot upgrade an unknown log to forced");
-});
+  // Hanging read: the budget expires and the answer is still "unknown".
+  const hanging = realSession("session-c3-hang");
+  seedNotice(hanging, notice(cardId));
+  pretendLogSize(hanging, 120);
+  dropOwnEvents(hanging);
+  const hangQuery = makeQuery(() => new Promise(() => {}));
+  const hangCtx = makeCtx({ sessionQuery: hangQuery });
+  const startedAt = Date.now();
+  const hung = await callDelete(hangCtx.captured, hanging, { id: cardId });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(hung.status, "submitted", "an unreadable log is never an empty one");
+  assert.ok(elapsed >= 700, "waited for the 750ms budget, got " + elapsed + "ms");
+  assert.ok(
+    hangCtx.captured.logs.some((entry) => /failed \(timeout\) after \d+ms/.test(entry)),
+    "the hang is named as a timeout: " + JSON.stringify(hangCtx.captured.logs)
+  );
 
-test("c2: sessionQuery 完全缺失（没有 reflect、也没有 sessionQuery）→ 回退 ownEvents，不抛", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
-  const session = realSession("session-c2");
-  seedNotice(session, notice("8f3bf8a1-7777-4aaa-8bbb-0123456789ab"));
-  const registered = [];
-  const ctx = {
-    tools: { register(definition) { registered.push(definition); } },
-    sessionProjections: { register() {} }
-  };
-  apply(ctx);
-  const tool = registered.find((definition) => definition.name === "taskcard_delete");
-  const result = await tool.execute({ id: "8f3bf8a1" }, { agent: { session } });
-  assert.equal(result.status, "deleted", "the fallback still completes ids and finds the card");
-  assert.equal(result.id, "8f3bf8a1-7777-4aaa-8bbb-0123456789ab");
-});
-
-test("c3: sessionQuery 形状不对（readSession 非函数 / 返回非快照）→ 回退 ownEvents，不抛", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
-  // One fresh session per shape: each call writes a record, so a shared session
-  // would answer already_deleted from the second iteration on.
-  const shapes = [
-    { label: "readSession 非函数", sessionQuery: { readSession: "nope" } },
-    { label: "readSession 返回 null", sessionQuery: makeQuery(async () => null) },
-    { label: "快照缺 events", sessionQuery: makeQuery(async () => ({ session: { id: "session-c3" } })) },
-    { label: "events 非数组", sessionQuery: makeQuery(async () => ({ events: "not-an-array", inheritedEventCount: 0 })) },
-    { label: "readSession 返回数字", sessionQuery: makeQuery(async () => 42) }
-  ];
-  let index = 0;
-  for (const shape of shapes) {
-    index += 1;
-    const cardId = "8f3bf8a1-8888-4aaa-8bbb-012345678" + String(index).padStart(3, "0");
-    const session = realSession("session-c3-" + index);
-    seedNotice(session, notice(cardId));
-    const { captured } = makeCtx({ sessionQuery: shape.sessionQuery });
-    const result = await callDelete(captured, session, { id: cardId });
-    assert.equal(result.status, "deleted", shape.label + " degrades to the fallback");
-    assert.equal(result.id, cardId, shape.label + ": still the addressed card");
-  }
-});
-
-test("c4: 可读但本会话为空区间 → not_found（force=true → forced），不是 submitted", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
-  const session = realSession("session-c4");
-  const query = makeQuery(async () => snapshotOf(session));
-  const { captured } = makeCtx({ sessionQuery: query });
-
-  const missing = await callDelete(captured, session, { id: "deadbeef-0000-4000-8000-000000000001" });
-  assert.equal(missing.status, "not_found", "a readable empty own log proves absence");
-  assert.equal(missing.ok, false);
-
-  const forced = await callDelete(captured, session, { id: "deadbeef-0000-4000-8000-000000000002", force: true });
-  assert.equal(forced.status, "forced", "force writes despite absence");
-  assert.equal(forced.ok, true);
+  // force cannot upgrade an unknown log either.
+  const forced = await callDelete(hangCtx.captured, hanging, { id: "ffffffff-0000-4000-8000-000000000000", force: true });
+  assert.equal(forced.status, "submitted");
 });
 
 // --- (d) fork safety ------------------------------------------------------
 
-/** Real seeded fork: parent's own events become the child's inherited prefix. */
+/** Real seeded fork: the parent own events become the child inherited prefix. */
 function realFork(childId, parent) {
   return host.Session.create(
     childId,
@@ -378,46 +647,53 @@ function realFork(childId, parent) {
   );
 }
 
-test("d1: fork 安全（新通道）：继承前缀里的卡片不算本会话 announce → not_found", async (t) => {
+test("d1: fork 安全（readSession 通道）：继承前缀里的卡片不算本会话 announce → not_found", async (t) => {
   if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
   const parent = realSession("session-parent-1");
-  const inheritedId = "8f3bf8a1-9999-4aaa-8bbb-0123456789ab";
+  const inheritedId = "8f3bf8a1-aaaa-4aaa-8bbb-0123456789ab";
   seedNotice(parent, notice(inheritedId));
   const fork = realFork("session-fork-1", parent);
   assert.equal(fork.inheritedEventCount, 1, "fork really carries an inherited prefix");
-
-  // The async channel answers the complete raw log (inherited prefix included),
-  // exactly like the host: the plugin must cut it at inheritedEventCount.
+  // Live read unavailable → the async channel answers the complete raw log
+  // (inherited prefix included), exactly like the host: the plugin must cut it at
+  // inheritedEventCount.
+  dropOwnEvents(fork);
   const query = makeQuery(async () => snapshotOf(fork));
   const { captured } = makeCtx({ sessionQuery: query });
 
   const result = await callDelete(captured, fork, { id: inheritedId });
-  assert.equal(result.status, "not_found", "an inherited card is not this session's announcement");
+  assert.equal(result.status, "not_found", "an inherited card is not this session announcement");
   assert.equal(result.ok, false);
-  assert.equal(query.calls.readSession.length, 1, "the verdict came from the async channel");
+  assert.deepEqual(query.calls.readSession, ["session-fork-1"], "the verdict came from the async channel");
+  assert.equal(
+    fork.snapshotEvents().filter((event) => event.type === DELETE_EVENT).length,
+    0,
+    "nothing was written for an inherited card"
+  );
 });
 
-test("d2: fork 安全（回退路径）：真实 ownEvents 同样不含继承前缀", async (t) => {
+test("d2: fork 安全（live 路径）：真实 ownEvents 同样不含继承前缀", async (t) => {
   if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
   const parent = realSession("session-parent-2");
-  const inheritedId = "8f3bf8a1-aaaa-4aaa-8bbb-0123456789ab";
+  const inheritedId = "8f3bf8a1-bbbb-4aaa-8bbb-0123456789ab";
   seedNotice(parent, notice(inheritedId));
   const fork = realFork("session-fork-2", parent);
   const ownEvents = spyOwnEvents(fork);
   const { captured } = makeCtx({ sessionQuery: makeQuery(async () => { throw new Error("down"); }) });
 
   const result = await callDelete(captured, fork, { id: inheritedId });
-  assert.equal(ownEvents.count, 1, "deprecated fallback used");
-  assert.equal(result.status, "not_found", "fork-safety holds on the fallback path too");
+  assert.equal(ownEvents.count, 1, "the live read answered");
+  assert.equal(result.status, "not_found", "fork-safety holds on the live path");
 });
 
-test("d3: fork 安全：本会话自己 announce 的卡片仍可删除 → deleted", async (t) => {
+test("d3: fork 安全：本会话自己 announce 的卡片仍可删除（通道路径）→ deleted", async (t) => {
   if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
   const parent = realSession("session-parent-3");
-  seedNotice(parent, notice("8f3bf8a1-bbbb-4aaa-8bbb-0123456789ab"));
+  seedNotice(parent, notice("8f3bf8a1-cccc-4aaa-8bbb-0123456789ab"));
   const fork = realFork("session-fork-3", parent);
-  const ownId = "8f3bf8a1-cccc-4aaa-8bbb-0123456789ab";
+  const ownId = "8f3bf8a1-dddd-4aaa-8bbb-0123456789ab";
   seedNotice(fork, notice(ownId));
+  dropOwnEvents(fork);
   const query = makeQuery(async () => snapshotOf(fork));
   const { captured } = makeCtx({ sessionQuery: query });
 
@@ -426,17 +702,37 @@ test("d3: fork 安全：本会话自己 announce 的卡片仍可删除 → delet
   assert.equal(query.calls.readSession.length, 1);
 });
 
-test("d4: fork 安全（桩）：inheritedEventCount 之内的通知不参与判定", async () => {
-  // Same rule, fake session: the complete log carries one inherited notice.
+test("d4: fork 安全：live 重试路径同样不吃继承前缀", async (t) => {
+  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  const parent = realSession("session-parent-4");
   const inheritedId = "8f3bf8a1-eeee-4aaa-8bbb-0123456789ab";
+  seedNotice(parent, notice(inheritedId));
+  const fork = realFork("session-fork-4", parent);
+  pretendLogSize(fork, 200);
+  const ownEvents = spyOwnEvents(fork, { throwOnCall: [1] });
+  const query = makeQuery(async () => { throw new Error("channel down"); });
+  const { captured } = makeCtx({ sessionQuery: query });
+
+  const result = await callDelete(captured, fork, { id: inheritedId });
+  assert.equal(ownEvents.count, 2, "first live attempt threw, the retry answered");
+  assert.equal(result.status, "not_found", "the inherited prefix is still not this session own");
+  assert.equal(
+    fork.snapshotEvents().filter((event) => event.type === DELETE_EVENT).length,
+    0
+  );
+});
+
+test("d5: fork 安全（桩）：inheritedEventCount 之内的通知不参与判定", async () => {
+  // Same rule, fake session: the complete log carries one inherited notice.
+  const inheritedId = "8f3bf8a1-ffff-4aaa-8bbb-0123456789ab";
   const all = [noticeEvent(inheritedId, 0)];
   const session = {
-    header: { id: "session-d4", delegationDepth: 0 },
-    inheritedEventCount: 1,
-    ownEvents: () => []
+    header: { id: "session-d5", delegationDepth: 0 },
+    seq: 1,
+    inheritedEventCount: 1
   };
   const query = makeQuery(async () => ({
-    session: { id: "session-d4" },
+    session: { id: "session-d5" },
     inheritedEventCount: 1,
     events: all
   }));
@@ -447,27 +743,33 @@ test("d4: fork 安全（桩）：inheritedEventCount 之内的通知不参与判
   assert.equal(missing.ok, false);
 });
 
-// --- budget (750ms) -------------------------------------------------------
+// --- (e) performance proof: a 300k-event live session must stay instant ----
 
-test("e1: sessionQuery 挂住不返回 → 750ms 预算内回退 ownEvents，不抛", async (t) => {
+test("e1: seq=300000 的 live 会话整条 delete 路径 < 100ms，readSession 零调用", async (t) => {
   if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
-  const cardId = "8f3bf8a1-dddd-4aaa-8bbb-0123456789ab";
   const session = realSession("session-e1");
+  const cardId = "8f3bf8a1-1a1a-4aaa-8bbb-0123456789ab";
   seedNotice(session, notice(cardId));
-  const query = makeQuery(() => new Promise(() => {})); // never settles
+  // A 300k-event log, faked at the getter the plugin reads. ownEvents() still
+  // returns the real (tiny) own range, exactly like a live session would.
+  pretendLogSize(session, 300000);
+  let readSessionCalls = 0;
+  const query = makeQuery(async () => {
+    readSessionCalls += 1;
+    throw new Error("readSession must never be reached for a 300k-event live session");
+  });
   const { captured } = makeCtx({ sessionQuery: query });
 
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const result = await callDelete(captured, session, { id: cardId });
-  const elapsed = Date.now() - startedAt;
+  const elapsed = performance.now() - startedAt;
 
-  assert.equal(result.status, "deleted", "fallback answered after the budget expired");
-  assert.equal(query.calls.readSession.length, 1);
-  // The budget is short on purpose (a full-log read on a ~17k-event session must
-  // not delay the instant ownEvents() fallback): ~750ms, with slack for a
-  // loaded runner, and far below the old 3s ceiling.
-  assert.ok(elapsed >= 700, "waited for the 750ms budget, got " + elapsed + "ms");
-  assert.ok(elapsed < 2000, "did not hang past the budget, got " + elapsed + "ms");
+  assert.equal(result.status, "deleted");
+  assert.equal(readSessionCalls, 0, "the blocking channel was never touched");
+  assert.ok(elapsed < 100, "whole delete path stayed instant, took " + elapsed.toFixed(2) + "ms");
+  // The measured value is part of the evidence.
+  t.diagnostic("300k-event delete path: " + elapsed.toFixed(2) + "ms");
+  assert.match(readReports(captured)[0], /path=live .*events=300000/, readReports(captured)[0]);
 });
 
 // --- zero behavior change outside the read --------------------------------
@@ -489,3 +791,4 @@ test("f1: 注册面与 notify 行为不变（2 工具 + 1 投影；notify 照常
   const notices = session.snapshotEvents().filter((event) => event.type === NOTIFY_EVENT);
   assert.equal(notices.length, 1, "notify still writes exactly one record");
 });
+

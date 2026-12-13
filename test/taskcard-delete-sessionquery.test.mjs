@@ -24,11 +24,13 @@
  *   { session, inheritedEventCount, events } snapshot the host returns, built from
  *   a real Session snapshotEvents(), so the plugin own-range cut is exercised
  *   against faithful data.
- * - the session is a **real** rc.5 Session (detached, via Session.create) whenever
- *   the write path runs: appendPluginRecord only accepts a genuine Session
- *   receiver, so a fake one could not prove deleted/forced/submitted end-to-end.
- *   Where the host package is unavailable the write-path tests skip; the read-only
- *   ones keep running on stub sessions.
+ * - the session is a **real** host Session whenever the write path runs:
+ *   appendPluginRecord only accepts a genuine Session receiver, so a fake one
+ *   could not prove deleted/forced/submitted end-to-end. The detached-Session
+ *   factory follows the host generation (Session.create on 0.2.x;
+ *   ArraySessionData + Session.fromData on 0.3.x; a hand-rolled minimal
+ *   SessionData as the last resort), and the write-path tests skip only where
+ *   every tier is unavailable; the read-only ones keep running on stub sessions.
  * - log size is faked by shadowing the prototype getter Session#seq
  *   (pretendLogSize), which is exactly what the plugin reads.
  * - both readers are instrumented, never trusted: spies count calls (and can throw
@@ -48,9 +50,11 @@ import { apply } from "../lib/index.js";
  *
  * DSH 0.3.0 moved `appendPluginRecord` out of `@deepseek-ai/dsh-session` into
  * `@deepseek-ai/dsh-session-store` (the old specifier still resolves but no longer
- * carries it), so the two capabilities are probed where each now lives. Keeping the
+ * carries it), so the two capabilities are probed where each now lives; 0.3.0 also
+ * moved the in-memory SessionData builders into `@deepseek-ai/dsh-session-data`,
+ * probed the same way for the detached-Session factory below. Keeping the
  * per-package probe lets the same suite run on 0.2.x (session only) and 0.3.x
- * (session + store).
+ * (session + store + session-data).
  */
 /**
  * Resolve one host package the way lib/index.js does: bare specifier first (the
@@ -94,27 +98,94 @@ async function importHostPackage(specifier) {
 
 const host = await importHostPackage("@deepseek-ai/dsh-session");
 const hostStore = await importHostPackage("@deepseek-ai/dsh-session-store");
+const hostSessionData = await importHostPackage("@deepseek-ai/dsh-session-data");
 /** The commit path, from whichever package this generation ships it in. */
 const hostAppendRecord = (() => {
   if (hostStore !== null && typeof hostStore.appendPluginRecord === "function") return hostStore.appendPluginRecord;
   if (host !== null && typeof host.appendPluginRecord === "function") return host.appendPluginRecord;
   return null;
 })();
-/**
- * The detached-Session factory, per host generation.
- *
- * DSH 0.2.x exposed `Session.create(id)` on `@deepseek-ai/dsh-session`; 0.3.0 moved
- * the class to `@deepseek-ai/dsh-session-store` and replaced the factory with
- * `fromData(data, options)`, which needs a SessionData object the store builds itself.
- * The write-path cases therefore construct a session only where a zero-argument
- * factory exists; the read-only cases and the resolution case run everywhere.
- */
+/** The Session class, per host generation: 0.3.x ships it in the store, 0.2.x in the session package. */
 const hostSessionClass = (hostStore !== null && typeof hostStore.Session === "function")
   ? hostStore.Session
   : (host !== null && typeof host.Session === "function" ? host.Session : null);
-const hostSessionFactory = hostSessionClass !== null && typeof hostSessionClass.create === "function"
-  ? (id) => hostSessionClass.create(id)
+/** 0.3.x in-memory SessionData builders: writable data and the canonical fork seed. */
+const hostArraySessionData = hostSessionData !== null && typeof hostSessionData.ArraySessionData === "function"
+  ? hostSessionData.ArraySessionData
   : null;
+const hostBuildForkCreation = hostSessionData !== null && typeof hostSessionData.buildForkCreation === "function"
+  ? hostSessionData.buildForkCreation
+  : null;
+/**
+ * The detached-Session factory, per host generation, three tiers.
+ *
+ * DSH 0.2.x exposed `Session.create(id)` on `@deepseek-ai/dsh-session`; 0.3.0 moved
+ * the class to `@deepseek-ai/dsh-session-store` and replaced the factory with
+ * `fromData(data, options)`, which needs a SessionData object. The tiers are tried
+ * in order and the first one that builds a session wins:
+ *   (a) `Session.create(id)` — the 0.2.x zero-argument factory;
+ *   (b) `new ArraySessionData({ header, events })` + `Session.fromData(data,
+ *       { mode: "create", projections: [] })` — the 0.3.x store's own in-memory
+ *       data shape (plain id/isSeeded header, array events, writable);
+ *   (c) a hand-rolled minimal SessionData (header + events + seq/isEmpty getters +
+ *       snapshotEvents/append) + `fromData` — the last resort, only when (b) is
+ *       unavailable, because the Session constructor reads exactly that surface.
+ * The write-path cases run on whichever tier works; they skip only when all three
+ * tiers are unavailable, and the skip text names the missing link.
+ */
+const SESSION_FACTORY_FAILURES = [];
+/** The (c) last-resort SessionData: exactly the surface Session's constructor, seq getter and append path read. */
+function minimalSessionData(id) {
+  const events = [];
+  return {
+    header: { id, isSeeded: false },
+    inheritedEventCount: 0,
+    events,
+    get seq() { return events.length; },
+    get isEmpty() { return events.length === 0; },
+    eventAt(seq) { return events[seq]; },
+    snapshotEvents(fromSeq = 0, toSeqExclusive = events.length) {
+      return Object.freeze(events.slice(fromSeq, toSeqExclusive));
+    },
+    readEvents(fromSeq = 0, toSeqExclusive = events.length) {
+      return Promise.resolve(events.slice(fromSeq, toSeqExclusive));
+    },
+    append(appended) { for (const event of appended) events.push(event); }
+  };
+}
+/** Try the three tiers for one id; the first tier that constructs a Session wins. */
+function tryDetachedSession(id) {
+  if (hostSessionClass !== null && typeof hostSessionClass.create === "function") {
+    try {
+      return { session: hostSessionClass.create(id), tier: "Session.create" };
+    } catch (error) {
+      SESSION_FACTORY_FAILURES.push("Session.create threw: " + error.message);
+    }
+  }
+  if (hostSessionClass !== null && typeof hostSessionClass.fromData === "function" && hostArraySessionData !== null) {
+    try {
+      const data = new hostArraySessionData({ header: { id, isSeeded: false }, events: [] });
+      return { session: hostSessionClass.fromData(data, { mode: "create", projections: [] }), tier: "ArraySessionData+fromData" };
+    } catch (error) {
+      SESSION_FACTORY_FAILURES.push("ArraySessionData+fromData threw: " + error.message);
+    }
+  }
+  if (hostSessionClass !== null && typeof hostSessionClass.fromData === "function") {
+    try {
+      return { session: hostSessionClass.fromData(minimalSessionData(id), { mode: "create", projections: [] }), tier: "minimal-data+fromData" };
+    } catch (error) {
+      SESSION_FACTORY_FAILURES.push("minimal-data+fromData threw: " + error.message);
+    }
+  }
+  if (hostSessionClass === null) SESSION_FACTORY_FAILURES.push("no host Session class in @deepseek-ai/dsh-session-store or @deepseek-ai/dsh-session");
+  else if (typeof hostSessionClass.create !== "function" && typeof hostSessionClass.fromData !== "function") SESSION_FACTORY_FAILURES.push("host Session has neither create nor fromData");
+  if (hostArraySessionData === null) SESSION_FACTORY_FAILURES.push("no ArraySessionData in @deepseek-ai/dsh-session-data");
+  return { session: null, tier: null };
+}
+/** One throwaway probe at load: the tier that wins here wins for every real session. */
+const hostSessionProbe = tryDetachedSession("taskcards-host-session-probe");
+const hostSessionTier = hostSessionProbe.tier;
+const hostSessionFactory = hostSessionTier === null ? null : (id) => tryDetachedSession(id).session;
 /** Real detached Sessions (needed by every path that writes a deletion record). */
 const HAS_HOST_SESSION = hostSessionFactory !== null && hostAppendRecord !== null;
 /**
@@ -122,15 +193,24 @@ const HAS_HOST_SESSION = hostSessionFactory !== null && hostAppendRecord !== nul
  *
  * `appendPluginRecord` itself resolves on both generations (the store on 0.3.x, the
  * session package before that). What 0.3.0 removed is the zero-argument Session
- * factory these cases build their receiver with — `Session.create(id)` became
- * `Session.fromData(data, options)`, and `data` is a SessionData object only the
- * store's own lifecycle builds. The plugin never constructs a session (it receives
- * the caller's), so this costs coverage of the *write* path only; the read path,
- * the resolution path and the fail-closed path still run.
+ * factory these cases built their receiver with, so the factory above reconstructs
+ * the detached session from the store's own in-memory data builders. The plugin
+ * never constructs a session (it receives the caller's), so a failure here costs
+ * coverage of the *write* path only; the read path, the resolution path and the
+ * fail-closed path still run — and the skip text names exactly which link is
+ * missing.
  */
 const SKIP_NO_HOST_SESSION = hostAppendRecord !== null
-  ? "host Session factory unavailable (0.3.0 removed Session.create; write-path cases need a detached receiver)"
-  : "host appendPluginRecord unavailable";
+  ? "no host Session factory tier worked: " + (SESSION_FACTORY_FAILURES.join("; ") || "all tiers unavailable")
+  : "host appendPluginRecord unavailable (probed @deepseek-ai/dsh-session-store and @deepseek-ai/dsh-session)";
+/** Whether the fork cases can build a real seeded fork (0.2.x create-prefix or 0.3.x buildForkCreation). */
+const HAS_HOST_FORK = HAS_HOST_SESSION && (
+  (hostSessionClass !== null && typeof hostSessionClass.create === "function")
+  || (hostBuildForkCreation !== null && hostArraySessionData !== null)
+);
+const SKIP_NO_HOST_FORK = HAS_HOST_SESSION
+  ? "host fork construction unavailable (neither Session.create prefix nor buildForkCreation + ArraySessionData)"
+  : SKIP_NO_HOST_SESSION;
 
 const NOTIFY_EVENT = "plugin:ui-taskcards/notify";
 const DELETE_EVENT = "plugin:ui-taskcards/delete";
@@ -178,8 +258,8 @@ async function callDelete(captured, session, args) {
 
 /** Real detached Session seeded with plugin records (the host own write path). */
 function realSession(id) {
-  assert.ok(HAS_HOST_SESSION, "host @deepseek-ai/dsh-session available");
-  return host.Session.create(id);
+  assert.ok(HAS_HOST_SESSION, "host detached Session available");
+  return hostSessionFactory(id);
 }
 
 /** Append one plugin record to a real Session. */
@@ -717,18 +797,38 @@ test("c3: live 与 readSession 都不可用 → submitted（未知），不抛�
 
 // --- (d) fork safety ------------------------------------------------------
 
-/** Real seeded fork: the parent own events become the child inherited prefix. */
+/**
+ * Real seeded fork: the parent own events become the child inherited prefix.
+ *
+ * 0.2.x took the prefix straight into `Session.create`; 0.3.x builds the canonical
+ * fork seed with `buildForkCreation` (parent events + `session/end-seed` marker,
+ * exact inheritedEventCount) and carries it into `fromData` through ArraySessionData
+ * — the same shape the store's own fork path produces.
+ */
 function realFork(childId, parent) {
-  return host.Session.create(
-    childId,
-    parent.ownEvents(),
-    { ...parent.header, id: childId, isSeeded: true, parentSession: parent.header.id },
-    parent.seq
-  );
+  assert.ok(HAS_HOST_FORK, "host fork construction available");
+  if (hostSessionClass !== null && typeof hostSessionClass.create === "function") {
+    return hostSessionClass.create(
+      childId,
+      parent.ownEvents(),
+      { ...parent.header, id: childId, isSeeded: true, parentSession: parent.header.id },
+      parent.seq
+    );
+  }
+  const creation = hostBuildForkCreation(parent, childId, {
+    at: parent.seq - 1,
+    meta: { parentSession: parent.header.id }
+  });
+  const forkData = new hostArraySessionData({
+    header: creation.header,
+    inheritedEventCount: creation.options.inheritedEventCount,
+    events: creation.options.seed
+  });
+  return hostSessionClass.fromData(forkData, { mode: "create", projections: [] });
 }
 
 test("d1: fork 安全（readSession 通道）：继承前缀里的卡片不算本会话 announce → not_found", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
+  if (!HAS_HOST_FORK) return t.skip(SKIP_NO_HOST_FORK);
   const parent = realSession("session-parent-1");
   const inheritedId = "8f3bf8a1-aaaa-4aaa-8bbb-0123456789ab";
   seedNotice(parent, notice(inheritedId));
@@ -753,7 +853,7 @@ test("d1: fork 安全（readSession 通道）：继承前缀里的卡片不算�
 });
 
 test("d2: fork 安全（live 路径）：真实 ownEvents 同样不含继承前缀", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
+  if (!HAS_HOST_FORK) return t.skip(SKIP_NO_HOST_FORK);
   const parent = realSession("session-parent-2");
   const inheritedId = "8f3bf8a1-bbbb-4aaa-8bbb-0123456789ab";
   seedNotice(parent, notice(inheritedId));
@@ -767,7 +867,7 @@ test("d2: fork 安全（live 路径）：真实 ownEvents 同样不含继承前�
 });
 
 test("d3: fork 安全：本会话自己 announce 的卡片仍可删除（通道路径）→ deleted", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
+  if (!HAS_HOST_FORK) return t.skip(SKIP_NO_HOST_FORK);
   const parent = realSession("session-parent-3");
   seedNotice(parent, notice("8f3bf8a1-cccc-4aaa-8bbb-0123456789ab"));
   const fork = realFork("session-fork-3", parent);
@@ -783,7 +883,7 @@ test("d3: fork 安全：本会话自己 announce 的卡片仍可删除（通道�
 });
 
 test("d4: fork 安全：live 重试路径同样不吃继承前缀", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
+  if (!HAS_HOST_FORK) return t.skip(SKIP_NO_HOST_FORK);
   const parent = realSession("session-parent-4");
   const inheritedId = "8f3bf8a1-eeee-4aaa-8bbb-0123456789ab";
   seedNotice(parent, notice(inheritedId));
@@ -885,6 +985,7 @@ test("g1: appendPluginRecord resolves on this host generation (0.3.x store or 0.
   const fromSession = host !== null && typeof host.appendPluginRecord === "function";
   assert.ok(fromStore || fromSession, "one of the two host packages must carry appendPluginRecord");
   t.diagnostic("resolved from: " + (fromStore ? "@deepseek-ai/dsh-session-store" : "@deepseek-ai/dsh-session"));
+  t.diagnostic("detached-Session factory tier: " + (hostSessionTier ?? "none"));
 });
 
 test("g2: a non-Session receiver fails closed instead of writing a bare append", async (t) => {
@@ -910,4 +1011,3 @@ test("g2: a non-Session receiver fails closed instead of writing a bare append",
   );
   assert.equal(appended, 0, "the plugin must never fall back to a bare session.append");
 });
-

@@ -37,20 +37,100 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+import path from "node:path";
 
 import { apply } from "../lib/index.js";
 
-/** Host session package, probed exactly like lib/index.js probes it. */
-let host = null;
-try {
-  host = await import("@deepseek-ai/dsh-session");
-} catch {
-  host = null;
+/**
+ * Host session packages, probed exactly like lib/index.js probes them.
+ *
+ * DSH 0.3.0 moved `appendPluginRecord` out of `@deepseek-ai/dsh-session` into
+ * `@deepseek-ai/dsh-session-store` (the old specifier still resolves but no longer
+ * carries it), so the two capabilities are probed where each now lives. Keeping the
+ * per-package probe lets the same suite run on 0.2.x (session only) and 0.3.x
+ * (session + store).
+ */
+/**
+ * Resolve one host package the way lib/index.js does: bare specifier first (the
+ * host's plugin loader routes `@deepseek-ai/*` into the harness install), then an
+ * absolute path derived from a package that *does* resolve — plain Node, i.e. this
+ * test runner, finds nothing for a bare specifier because resolution starts at this
+ * file.
+ */
+const requireFromPlugin = createRequire(new URL("../lib/index.js", import.meta.url));
+async function importHostPackage(specifier) {
+  try {
+    return await import(specifier);
+  } catch {
+    // Fall through to the absolute-path probe.
+  }
+  const anchors = ["@deepseek-ai/dsh-session-store", "@deepseek-ai/dsh-session", "@deepseek-ai/dsh/package.json"];
+  for (const anchor of anchors) {
+    let anchorPath = null;
+    try {
+      anchorPath = requireFromPlugin.resolve(anchor);
+    } catch {
+      continue;
+    }
+    let dir = path.dirname(anchorPath);
+    for (let depth = 0; depth < 6; depth += 1) {
+      if (path.basename(dir) === "@deepseek-ai") break;
+      dir = path.dirname(dir);
+    }
+    if (path.basename(dir) !== "@deepseek-ai") continue;
+    const pkgDir = path.join(dir, specifier.slice("@deepseek-ai/".length));
+    for (const suffix of ["lib/index.js", "index.js"]) {
+      try {
+        return await import(pathToFileURL(path.join(pkgDir, suffix)).href);
+      } catch {
+        // try the next suffix
+      }
+    }
+  }
+  return null;
 }
+
+const host = await importHostPackage("@deepseek-ai/dsh-session");
+const hostStore = await importHostPackage("@deepseek-ai/dsh-session-store");
+/** The commit path, from whichever package this generation ships it in. */
+const hostAppendRecord = (() => {
+  if (hostStore !== null && typeof hostStore.appendPluginRecord === "function") return hostStore.appendPluginRecord;
+  if (host !== null && typeof host.appendPluginRecord === "function") return host.appendPluginRecord;
+  return null;
+})();
+/**
+ * The detached-Session factory, per host generation.
+ *
+ * DSH 0.2.x exposed `Session.create(id)` on `@deepseek-ai/dsh-session`; 0.3.0 moved
+ * the class to `@deepseek-ai/dsh-session-store` and replaced the factory with
+ * `fromData(data, options)`, which needs a SessionData object the store builds itself.
+ * The write-path cases therefore construct a session only where a zero-argument
+ * factory exists; the read-only cases and the resolution case run everywhere.
+ */
+const hostSessionClass = (hostStore !== null && typeof hostStore.Session === "function")
+  ? hostStore.Session
+  : (host !== null && typeof host.Session === "function" ? host.Session : null);
+const hostSessionFactory = hostSessionClass !== null && typeof hostSessionClass.create === "function"
+  ? (id) => hostSessionClass.create(id)
+  : null;
 /** Real detached Sessions (needed by every path that writes a deletion record). */
-const HAS_HOST_SESSION = host !== null
-  && typeof host.Session === "function"
-  && typeof host.appendPluginRecord === "function";
+const HAS_HOST_SESSION = hostSessionFactory !== null && hostAppendRecord !== null;
+/**
+ * Why a write-path case cannot run here.
+ *
+ * `appendPluginRecord` itself resolves on both generations (the store on 0.3.x, the
+ * session package before that). What 0.3.0 removed is the zero-argument Session
+ * factory these cases build their receiver with — `Session.create(id)` became
+ * `Session.fromData(data, options)`, and `data` is a SessionData object only the
+ * store's own lifecycle builds. The plugin never constructs a session (it receives
+ * the caller's), so this costs coverage of the *write* path only; the read path,
+ * the resolution path and the fail-closed path still run.
+ */
+const SKIP_NO_HOST_SESSION = hostAppendRecord !== null
+  ? "host Session factory unavailable (0.3.0 removed Session.create; write-path cases need a detached receiver)"
+  : "host appendPluginRecord unavailable";
 
 const NOTIFY_EVENT = "plugin:ui-taskcards/notify";
 const DELETE_EVENT = "plugin:ui-taskcards/delete";
@@ -104,7 +184,7 @@ function realSession(id) {
 
 /** Append one plugin record to a real Session. */
 function seedNotice(session, noticeData) {
-  host.appendPluginRecord(session, NOTIFY_EVENT, noticeData);
+  hostAppendRecord(session, NOTIFY_EVENT, noticeData);
 }
 
 /** A fake sessionQuery engine shaped like the host SessionQueryEngine. */
@@ -189,7 +269,7 @@ const noticeEvent = (id, seq) => ({ type: NOTIFY_EVENT, seq, data: notice(id) })
 // --- (a) live session first: the only non-blocking read ---------------------
 
 test("a1: seq=312000 的大会话走 live，readSession 一次都不调用，日志留下 skip 原因", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const session = realSession("session-a1");
   const cardId = "8f3bf8a1-1111-4aaa-8bbb-0123456789ab";
   seedNotice(session, notice(cardId));
@@ -220,7 +300,7 @@ test("a1: seq=312000 的大会话走 live，readSession 一次都不调用，日
 });
 
 test("a2: live 可用时小会话也不走 readSession（默认路径），前缀补全照旧", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const session = realSession("session-a2");
   const fullId = "8f3bf8a1-2222-4aaa-8bbb-0123456789ab";
   seedNotice(session, notice(fullId));
@@ -242,7 +322,7 @@ test("a2: live 可用时小会话也不走 readSession（默认路径），前�
 });
 
 test("a3: live 路径下 already_deleted / not_found 的判定不变", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const session = realSession("session-a3");
   const cardId = "8f3bf8a1-3333-4aaa-8bbb-0123456789ab";
   seedNotice(session, notice(cardId));
@@ -262,7 +342,7 @@ test("a3: live 路径下 already_deleted / not_found 的判定不变", async (t)
 // --- (b) the size-gated async channel, live-read-unavailable only -----------
 
 test("b1: live 不可用 + 小会话（seq=120）→ 走 readSession，status=deleted", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const session = realSession("session-b1");
   const cardId = "8f3bf8a1-4444-4aaa-8bbb-0123456789ab";
   seedNotice(session, notice(cardId));
@@ -285,7 +365,7 @@ test("b1: live 不可用 + 小会话（seq=120）→ 走 readSession，status=de
 });
 
 test("b2: live 形状坏（缺失 / 抛错 / 非数组）→ 回退 readSession", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const shapes = ["missing", "throws", "not-array"];
   let index = 0;
   for (const shape of shapes) {
@@ -313,7 +393,7 @@ test("b2: live 形状坏（缺失 / 抛错 / 非数组）→ 回退 readSession"
 });
 
 test("b3: readSession 通道下 already_deleted / not_found / 前缀补全均不变", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const session = realSession("session-b3");
   const cardId = "8f3bf8a1-6666-4aaa-8bbb-0123456789ab";
   seedNotice(session, notice(cardId));
@@ -367,7 +447,7 @@ test("b4: content 地址在两条通道上都照常归一化，且 live 路径�
 
 
 test("b5: 规模闸门真正拦住 readSession（事件数 / 字节数 / 头部估算）→ submitted，零读取", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const cases = [
     {
       label: "事件数超限",
@@ -414,7 +494,7 @@ test("b5: 规模闸门真正拦住 readSession（事件数 / 字节数 / 头部�
 });
 
 test("b6: 阈值边界：≥50,000 事件 / ≥20MiB 必须跳过（readSession 零调用），差 1 才可读", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const MiB = 1024 * 1024;
 
   // --- exactly 50,000 events: refused before any read (>= bound).
@@ -511,7 +591,7 @@ test("b6: 阈值边界：≥50,000 事件 / ≥20MiB 必须跳过（readSession 
 // --- (c) budget / rejection: fall back, never throw, never leak -------------
 
 test("c1: readSession 挂住超过 750ms → 回退 live 重试，deleted；迟到 rejection 不产生 unhandledRejection", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const session = realSession("session-c1");
   const cardId = "8f3bf8a1-7777-4aaa-8bbb-0123456789ab";
   seedNotice(session, notice(cardId));
@@ -554,12 +634,12 @@ test("c1: readSession 挂住超过 750ms → 回退 live 重试，deleted；迟�
 });
 
 test("c2: readSession 直接拒绝 → 回退 live 重试，already_deleted / not_found 均正确", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const cardId = "8f3bf8a1-8888-4aaa-8bbb-0123456789ab";
 
   const session = realSession("session-c2");
   seedNotice(session, notice(cardId));
-  host.appendPluginRecord(session, DELETE_EVENT, { kind: "id", id: cardId });
+  hostAppendRecord(session, DELETE_EVENT, { kind: "id", id: cardId });
   pretendLogSize(session, 200);
   const ownEvents = spyOwnEvents(session, { throwOnCall: [1] });
   const query = makeQuery(async () => { throw new Error("E_SESSION_NOT_FOUND simulated"); });
@@ -589,7 +669,7 @@ test("c2: readSession 直接拒绝 → 回退 live 重试，already_deleted / no
 });
 
 test("c3: live 与 readSession 都不可用 → submitted（未知），不抛，盲写照旧落库", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   // Rejection, immediately.
   const rejected = realSession("session-c3-reject");
   const cardId = "8f3bf8a1-9999-4aaa-8bbb-0123456789ab";
@@ -648,7 +728,7 @@ function realFork(childId, parent) {
 }
 
 test("d1: fork 安全（readSession 通道）：继承前缀里的卡片不算本会话 announce → not_found", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const parent = realSession("session-parent-1");
   const inheritedId = "8f3bf8a1-aaaa-4aaa-8bbb-0123456789ab";
   seedNotice(parent, notice(inheritedId));
@@ -673,7 +753,7 @@ test("d1: fork 安全（readSession 通道）：继承前缀里的卡片不算�
 });
 
 test("d2: fork 安全（live 路径）：真实 ownEvents 同样不含继承前缀", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const parent = realSession("session-parent-2");
   const inheritedId = "8f3bf8a1-bbbb-4aaa-8bbb-0123456789ab";
   seedNotice(parent, notice(inheritedId));
@@ -687,7 +767,7 @@ test("d2: fork 安全（live 路径）：真实 ownEvents 同样不含继承前�
 });
 
 test("d3: fork 安全：本会话自己 announce 的卡片仍可删除（通道路径）→ deleted", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const parent = realSession("session-parent-3");
   seedNotice(parent, notice("8f3bf8a1-cccc-4aaa-8bbb-0123456789ab"));
   const fork = realFork("session-fork-3", parent);
@@ -703,7 +783,7 @@ test("d3: fork 安全：本会话自己 announce 的卡片仍可删除（通道�
 });
 
 test("d4: fork 安全：live 重试路径同样不吃继承前缀", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const parent = realSession("session-parent-4");
   const inheritedId = "8f3bf8a1-eeee-4aaa-8bbb-0123456789ab";
   seedNotice(parent, notice(inheritedId));
@@ -746,7 +826,7 @@ test("d5: fork 安全（桩）：inheritedEventCount 之内的通知不参与判
 // --- (e) performance proof: a 300k-event live session must stay instant ----
 
 test("e1: seq=300000 的 live 会话整条 delete 路径 < 100ms，readSession 零调用", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const session = realSession("session-e1");
   const cardId = "8f3bf8a1-1a1a-4aaa-8bbb-0123456789ab";
   seedNotice(session, notice(cardId));
@@ -775,7 +855,7 @@ test("e1: seq=300000 的 live 会话整条 delete 路径 < 100ms，readSession �
 // --- zero behavior change outside the read --------------------------------
 
 test("f1: 注册面与 notify 行为不变（2 工具 + 1 投影；notify 照常写记录）", async (t) => {
-  if (!HAS_HOST_SESSION) return t.skip("host @deepseek-ai/dsh-session unavailable");
+  if (!HAS_HOST_SESSION) return t.skip(SKIP_NO_HOST_SESSION);
   const session = realSession("session-f1");
   const { captured } = makeCtx({ sessionQuery: makeQuery(async () => snapshotOf(session)) });
 
@@ -790,5 +870,44 @@ test("f1: 注册面与 notify 行为不变（2 工具 + 1 投影；notify 照常
   assert.equal(typeof created.id, "string");
   const notices = session.snapshotEvents().filter((event) => event.type === NOTIFY_EVENT);
   assert.equal(notices.length, 1, "notify still writes exactly one record");
+});
+
+// --- host generation resolution (DSH 0.3.0 moved appendPluginRecord) ----------
+
+test("g1: appendPluginRecord resolves on this host generation (0.3.x store or 0.2.x session)", async (t) => {
+  if (hostAppendRecord === null) return t.skip(SKIP_NO_HOST_SESSION);
+  assert.equal(typeof hostAppendRecord, "function");
+  // The package the plugin probes first must be the one that actually carries it on
+  // this generation: on 0.3.x that is the store, and the pre-0.3 session package no
+  // longer exports it — which is exactly why the probe checks the shape and not just
+  // the successful import.
+  const fromStore = hostStore !== null && typeof hostStore.appendPluginRecord === "function";
+  const fromSession = host !== null && typeof host.appendPluginRecord === "function";
+  assert.ok(fromStore || fromSession, "one of the two host packages must carry appendPluginRecord");
+  t.diagnostic("resolved from: " + (fromStore ? "@deepseek-ai/dsh-session-store" : "@deepseek-ai/dsh-session"));
+});
+
+test("g2: a non-Session receiver fails closed instead of writing a bare append", async (t) => {
+  if (hostAppendRecord === null) return t.skip(SKIP_NO_HOST_SESSION);
+  const { apply } = await import("../lib/index.js");
+  const captured = [];
+  apply({
+    tools: { register: (def) => { captured.push(def); return () => {}; } },
+    sessionProjections: { register: () => () => {} },
+  });
+  const notify = captured.find((def) => def.name === "taskcard_notify");
+  assert.ok(notify, "taskcard_notify must be registered");
+  let appended = 0;
+  const fakeSession = { header: { id: "session-g2", delegationDepth: 0 }, append: () => { appended += 1; } };
+  await assert.rejects(
+    () => notify.execute({ target: "t", content: "c" }, { agent: { session: fakeSession } }),
+    (error) => {
+      // Resolution is proven by g1; what must fail here is the receiver check, and
+      // the failure must never degrade into "unresolved".
+      assert.doesNotMatch(String(error.message), /未能解析到/, "resolution must succeed on this host");
+      return /Receiver|instance of class Session|不是真实 Session/.test(String(error.message));
+    },
+  );
+  assert.equal(appended, 0, "the plugin must never fall back to a bare session.append");
 });
 

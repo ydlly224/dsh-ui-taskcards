@@ -159,7 +159,8 @@ test("真实 bundle 经 ModuleLoader 在 vm 加载，默认记录含新水位字
   assert.equal(typeof h.api.captureTodos, "function");
   assert.deepEqual(plain(h.api.store.state.todoSeen), []);
   assert.equal(h.api.store.state.todoSeeded, true);
-  assert.equal(h.api.store.state.noticeSeedDone, true);
+  // 新记录默认未 seed：无 localStorage 的全新源首轮只记 notice id 不建卡
+  assert.equal(h.api.store.state.noticeSeedDone, false);
 });
 
 test("todoSeenKeyOf 三态：合法 key 原样、notify 排除、非法形状排除", () => {
